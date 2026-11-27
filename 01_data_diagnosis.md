@@ -1,0 +1,45 @@
+# Kloud Kart: data diagnosis
+
+**Extract:** 94 categories, 4,023 products, 40,420 customers, 159,384 orders, 336,559 order lines, 282,352 inventory movements (Aug 2025 to Nov 2026).
+**Method:** every check below is a query you can re-run. They are listed in the "How detected" column, and the fixes are in `sql/01_data_fixes.sql`.
+
+The findings are ranked by **danger**: how directly the problem corrupts money, stock or the decisions Nana makes. A tidy-looking column that harms nothing ranks below a quiet one that misstates revenue. Section C lists things that look wrong but are not, and that we deliberately left alone.
+
+## A. Problems that threaten Kloud Kart's numbers (ranked)
+
+| # | Problem | How detected | Size | What it costs Nana if uncorrected | What we did |
+|---|---|---|---|---|---|
+| 1 | **Overselling has already happened, and nothing in the database prevents it.** 14 products show negative stock. There are no constraints and no locking. | `WHERE stock_quantity < 0`; schema inspection (`\d products`) | 14 products, 27 units sold that did not exist | Refunds, apologies and bad reviews. In a flash sale (400 orders in 10 s) a naive build sold **400 units of a 50-unit product** in our test (see ADR-1). | Reset to 0 with an audited `correction` movement. `CHECK (stock_quantity >= 0)`. Atomic `place_order()`. |
+| 2 | **Order status is free text: 15 spellings of 5 statuses.** These include case variants, a leading space (`' completed'`), `complete` vs `completed` and `canceled` vs `cancelled`. | `GROUP BY status`; `'[' \|\| status \|\| ']'` and `length()` reveal the space | All 159,384 orders | A report filtering `status = 'completed'` sees **22,091 of 111,351** completed orders: GHS 66.5 M of GHS 339.6 M revenue (**80% missing**). Any status-based figure is wrong. | Normalised to 5 values (original kept in `status_raw`). `CHECK` constraint so new variants can't appear. |
+| 3 | **Stock counter disagrees with the stock ledger.** The movement log adds up exactly to `stock_quantity` for 3,879 products, but not for **144**. 40 corrections are literally noted *"recount, not applied"*. Others say *"see WhatsApp msg"* or *"??"*. | `stock_quantity` vs `SUM(change_qty)` per product (`stock_drift` view) | 144 products, 2,553 units unexplained, about GHS 3.9 M at list price | This is exactly why Nana can't trust his stock counts. Low-stock alerts and oversell protection are only as good as the counter. | Not overwritten, because a physical count is needed to know which side is right. Surfaced by the `stock_drift` view (our improvement). |
+| 4 | **Duplicated order lines.** The same line (order, product, qty, price) was loaded twice, and the copy has a much higher line id. | `GROUP BY order_id, product_id HAVING count(*) > 1`; after removing copies, **527 of 613** affected orders reconcile to their total exactly | 575 extra lines, 891 units, GHS 0.93 M | Inflates item-based sales, units sold and best-seller lists, and corrupts any stock reconciliation done from order lines. | Copies moved to `quarantine.order_items_duplicates`. 39 near-duplicates (different qty or price) left alone, because they may be genuine. |
+| 5 | **Order lines with no order (orphans).** | Anti-join: `order_items` `NOT EXISTS` in `orders` | 692 lines, 689 missing orders, GHS 0.83 M | Sales that can't be attributed to a customer or date. Item-based totals don't match order-based totals. | Moved to `quarantine.order_items`. Foreign key added. |
+| 6 | **Orders from customers who don't exist.** All are customer ids in the 999xxx range. | Anti-join: `orders` `NOT EXISTS` in `customers` | 210 orders (144 completed), GHS 0.67 M | Revenue nobody can be credited with. These may be test or ghost accounts. They would be silently dropped by an inner join or crash a foreign key. | Moved to `quarantine.orders` with their lines. Foreign key added. |
+| 7 | **Order total disagrees with its lines.** The ratios cluster at 0.75, 0.90, 1.10 and 1.25, which looks like discounts and fees not itemised. | `total_amount` vs `SUM(quantity * unit_price)` | 2,398 orders before cleaning; 1,935 after removing duplicates; 1,639 with clean prices (net GHS −1.86 M) | Spend figures depend on which column you trust. **Decision: `total_amount` is the truth**, because it is what the customer paid at checkout. | Documented. Report uses `total_amount`. Itemising discounts is a recommendation. |
+| 8 | **Same person registered twice.** Same email (differing only in case) and same name. | `GROUP BY lower(trim(email)) HAVING count(*) > 1` | 533 people, 1,066 accounts; 513 of them ordered on both; GHS 8.8 M spend split | Customer spend is split across two ids. Merging by email changes the top-100 by 1 entrant, and 2 top-100 customers are duplicates. Marketing double-contacts people. | Not merged (a business decision). Flagged in `monday_report.shares_email_with`. |
+| 9 | **Category tree is broken in two places.** There is a cycle (9001 'Seasonal Promotions' ↔ 9002 'Promotions') and a parent that doesn't exist (9003 'Clearance' → 8999). | Recursive CTE with a path array to detect revisits; anti-join on `parent_id` | 2 categories in a loop (6 products), 1 dangling | A naive recursive rollup **loops forever** on the cycle, and the dangling branch vanishes from rollups. | Promotions and Clearance made roots (logged in `quarantine.category_repairs`). Foreign key and `CHECK`. The rollup uses `CYCLE` detection so a future loop can't hang it. |
+| 10 | **Order lines with no usable price.** | `unit_price IS NULL` / `= 0` | 148 NULL and 152 zero (300 lines) | Item-based revenue understated. But 143 of 151 zero-price orders reconcile when the product's price is used, so the order total already has the real price. | Left as-is (total is the truth). `CHECK (unit_price >= 0)`. `place_order` always records a price. |
+| 11 | **Orders dated in the future.** The data runs to Aug 2027, but today is Nov 2026. | `WHERE order_date > now()` | 15 orders, GHS 40.9 k (and 33 matching movements) | Would inflate "lifetime spend" and appear as next year's months. Likely a clock or entry error. | Kept and flagged. Every report filters on an as-of date. |
+| 12 | **Movements for products that don't exist.** | Anti-join: `inventory_log` `NOT EXISTS` in `products` | 120 rows, 111 product ids (99xxx) | Ledger rows that belong to nothing, so the audit trail has holes. | Moved to `quarantine.inventory_log`. Foreign key added. |
+| 13 | **Sales can't be traced to orders.** The ledger has no `order_id`. 223 cancelled or refunded orders have a sale movement at their timestamp, but returns (564) can't be matched back to them. 32 completed orders have no sale movement at all. | Matching `inventory_log.created_at` to `orders.order_date` | Whole ledger | An auditor can't prove which movement belongs to which sale. This is the gap Nana's audit-trail requirement targets. | Added `inventory_log.order_id`. Every sale through `place_order()` now records it. `stock_audit_trail` view gives a running balance. |
+| 14 | **Products with no category.** | `category_id IS NULL` | 37 products | Invisible in the category rollup, so low stock there goes unseen. | Shown as "(uncategorised)" in `low_stock_products`. Assigning categories is a recommendation. |
+
+## B. Lower-risk hygiene issues (documented, not fixed)
+
+| Problem | Size | Why it ranks low |
+|---|---|---|
+| City spelled in different cases (`ACCRA`, `Accra`) | 12 real cities | Fix with `initcap(trim(city))` when reporting by city. Doesn't affect money or stock. |
+| Phone numbers in mixed formats (`+233…`, `0…`, `233…`, spaces, missing leading 0) | 24,189 of 40,420 not in a standard format | Affects contactability, not the numbers. Normalise to `+233XXXXXXXXX` in a later cleanup. |
+| `timestamp` without time zone | All tables | Safe today because Accra is GMT all year (decision: GMT). It becomes a risk if Kloud Kart ever operates in another zone. Recommend `timestamptz`. |
+
+## C. Looks wrong, but isn't (deliberately left alone)
+
+| Observation | Why it is fine |
+|---|---|
+| 4,116 order lines priced differently from the product's current price | `products.price` is *today's* price. Lines record the price *at the time of sale*. That is correct design. |
+| 406 product names used more than once | They are distinct products (different ids and categories). Names aren't identifiers. |
+| Customers in Lagos and Abuja (5,406) | Plausible cross-border customers. No evidence of error. |
+| Very large orders (up to GHS 227,751; 99.9th percentile about GHS 100 k) | They are consistent with the line items and plausible bulk or B2B purchases. They are outliers, not errors, so we flagged them without removing them. |
+| Pending, cancelled and refunded orders have no sale movement | Stock is logged when an order ships or completes. That is a valid policy, not a gap. |
+| 90 `stock_take` movements of 0 units | A count that found no difference is still worth recording. |
+| About 331 orders/day in the extract vs about 4,000/day in the brief | The extract is evidently a sample. Performance figures were measured on it and scale is discussed in the key decisions. |
